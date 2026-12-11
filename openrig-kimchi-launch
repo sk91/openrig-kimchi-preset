@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Launcher for the kimchi community-harness preset (kimchi-tui.yaml).
-# Follows the Cursor example's two-phase pattern: kimchi auto-generates a
-# session id with no caller-supplied name, so a short non-interactive priming
-# call establishes the session first, then this execs the real interactive
-# process attached to that same id.
+#
+# 2026-11-26 redesign: a fresh launch used to need a two-phase dance (a
+# non-interactive priming call to learn kimchi's auto-generated session id,
+# then exec attached to that id) because kimchi had no way to accept a
+# caller-chosen session id. That's no longer true - kimchi's --session-id
+# flag is live-verified end to end (via @earendil-works/pi-coding-agent's
+# own createSessionManager() -> SessionManager.create(...,{id})), so a fresh
+# launch is now a single exec, same as a resume.
 set -euo pipefail
 
 # Root cause (2026-11-23): rig-spec.md's `cwd` is universal/required for every
@@ -12,32 +16,57 @@ set -euo pipefail
 # a real project worktree, and `cd`-ing away from it here would silently move
 # the worker out of the directory its spec asked for.
 #
-# kimchi namespaces session files by cwd, not by KIMCHI_CODING_AGENT_DIR (that
-# var does not affect session storage - verified live 2026-11-20), so session
+# kimchi namespaces session files by cwd, not by agent-dir, so session
 # isolation across seats comes for free from each seat's own distinct cwd
 # (set in its member spec), not from anything this script does.
-#
-# KIMCHI_CODING_AGENT_DIR is kimchi's per-install skills/agents/global-AGENTS.md
-# home (per @earendil-works/pi-coding-agent) - unrelated to session storage and,
-# until now, never set by this launcher, so every kimchi-tui seat shared ONE
-# global ~/.config/kimchi/harness/ pool. SEAT_DIR below is that per-seat home:
-# isolated from cwd, isolated from every other seat, never touching the real
-# worktree a task worker's cwd points at.
-SEAT_DIR="${OPENRIG_SEAT_STATE_DIR:-$HOME/.openrig/state/kimchi/${OPENRIG_SESSION_NAME:-default}}"
+# OPENRIG_SESSION_NAME is "<logical-id>@<rig>" for an OpenRig-managed seat.
+# Default it once here so every consumer below is safe under `set -u`:
+# bash >= 4.4 errors on "${unset_var##pattern}" where bash 3.2 silently
+# expands it to empty.
+SESSION_NAME="${OPENRIG_SESSION_NAME:-default}"
+SEAT_DIR="${OPENRIG_SEAT_STATE_DIR:-$HOME/.openrig/state/kimchi/$SESSION_NAME}"
 mkdir -p "$SEAT_DIR"
 
-# agent-dir (2026-11-26): KIMCHI_CODING_AGENT_DIR env var was dropped before
-# merge - kimchi now reads this only via --agent-dir <path>, a flag passed
-# explicitly on every invocation below, never an env var.
-AGENT_DIR_ARGS=(--agent-dir "$SEAT_DIR")
+# Writes an error record so OpenRig reports identity unavailable with a
+# named reason rather than waiting the full 20s with nothing written.
+fail_launch_result() {
+  if [ -n "${OPENRIG_LAUNCH_RESULT:-}" ]; then
+    printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","error":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
+      "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$1" > "$OPENRIG_LAUNCH_RESULT"
+  fi
+}
 
-# --agent-dir isolates skills/agents/settings AND credentials (auth.json,
-# models.json) under the same dir - symlink (never copy) the global
-# credentials in so each seat doesn't need its own fresh login; a token
-# refresh in one seat then stays visible to every other seat, same as kimchi
-# already tolerates with concurrent processes sharing one auth.json today.
-# settings.json is deliberately NOT symlinked - that one stays genuinely
-# per-seat (e.g. per-seat resource enablement).
+# python3 is a hard dependency (trust.json pre-seed, settings.json merge,
+# kimchi-models.json parsing). Fail with a named reason instead of a bare
+# "python3: command not found" from deep inside one of those blocks.
+if ! command -v python3 >/dev/null 2>&1; then
+  fail_launch_result "python3 not found on PATH"
+  echo "openrig-kimchi-launch: python3 is required but was not found on PATH" >&2
+  exit 1
+fi
+
+# agent-dir (2026-12-10: switched from --agent-dir to the env var): upstream
+# master re-absorbed KIMCHI_CODING_AGENT_DIR as a first-class mechanism
+# (#1892) - our --agent-dir flag (PR1 in the fork) is now just sugar wrapping
+# this same env var, so exporting it directly drops our dependency on
+# carrying PR1 going forward. Isolates skills, agents, settings and
+# credentials (auth.json, models.json) under $SEAT_DIR exactly as before.
+export KIMCHI_CODING_AGENT_DIR="$SEAT_DIR"
+
+# Symlink (never copy) auth.json/models.json in from the global harness dir
+# so each seat doesn't need its own fresh login; a token refresh in one seat
+# then stays visible to every other seat, same as kimchi already tolerates
+# with concurrent processes sharing one auth.json today. settings.json is
+# deliberately NOT symlinked - that one stays genuinely per-seat (e.g.
+# per-seat resource enablement).
+#
+# (2026-11-26: briefly suspected models.json specifically of breaking
+# --agent-dir/--launch-overlay parsing entirely - isolated by binary search,
+# but root-caused by the kimchi session to something unrelated: those two
+# flags were never registered via pi.registerFlag() the way --mcp-config/
+# --permissions-config are, so they were rejected as unknown regardless of
+# agent-dir contents. Fixed upstream and verified clean against the exact
+# symlinked-real-models.json repro - safe to symlink both again.)
 KIMCHI_GLOBAL_HARNESS_DIR="$HOME/.config/kimchi/harness"
 for cred_file in auth.json models.json; do
   if [ ! -e "$SEAT_DIR/$cred_file" ]; then
@@ -45,14 +74,156 @@ for cred_file in auth.json models.json; do
   fi
 done
 
-fail_launch_result() {
-  # Writes an error record so OpenRig reports identity unavailable with a
-  # named reason rather than waiting the full 20s with nothing written.
-  if [ -n "${OPENRIG_LAUNCH_RESULT:-}" ]; then
-    printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","error":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
-      "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$1" > "$OPENRIG_LAUNCH_RESULT"
+# Selective skill loadout (2026-11-26): --agent-dir isolates skills/ too, so a
+# fresh SEAT_DIR starts with none at all - a seat would get zero skills
+# unless something populates it. Symlinking the WHOLE global catalog in would
+# hand every seat every skill regardless of role; instead, resolve the
+# specific skill ids this seat's own role declares and symlink only those
+# subdirectories. kimchi's skill-manager._findSkill does a plain directory
+# scan that follows symlinks transparently (verified against source by the
+# kimchi session) - no kimchi-side change needed for this to work.
+#
+# No per-seat loadout surface exists for a community-harness seat today
+# (`rig skill loadout --seat` is explicitly Claude Code/Codex-only - verified
+# live: "seat skills are kept for Claude Code and Codex seats"), and the
+# daemon hands community-harness launchers no OPENRIG_* var naming the
+# agent.yaml path either. So this falls back to the one place a seat's own
+# declared skill list actually lives: $OPENRIG_HOME/workspace/<rig>/.openrig/
+# agents/<logical-id>/agent.yaml's `profiles.default.uses.skills` - the same
+# file every OpenRig agent already declares this in. <rig> and <logical-id>
+# come from OPENRIG_SESSION_NAME ("<logical-id>@<rig>"), which matched this
+# agent's own directory name exactly for castai-orchestrator - a reasonable
+# but not independently-guaranteed convention (there's no dedicated env var
+# confirming it holds for every future kimchi seat; re-check if this ever
+# silently resolves zero skills for a seat whose agent.yaml declares some).
+AGENT_RIG="${SESSION_NAME##*@}"
+AGENT_LOGICAL_ID="${SESSION_NAME%@*}"
+AGENT_YAML="${OPENRIG_HOME:-$HOME/.openrig}/workspace/$AGENT_RIG/.openrig/agents/$AGENT_LOGICAL_ID/agent.yaml"
+
+if [ -f "$AGENT_YAML" ]; then
+  # Deliberately simple, not a full YAML parser - the one field this script
+  # reads is profiles.default.uses.skills, in either block-list
+  # (`skills:\n  - a\n  - b`) or inline (`skills: [a, b]` / `skills: []`)
+  # form; anything deeper in agent.yaml is never touched or needed here.
+  SKILLS_BLOCK="$(awk '
+    /^[[:space:]]*skills:/ { print; in_list=1; next }
+    in_list && /^[[:space:]]*-[[:space:]]/ { print; next }
+    in_list { exit }
+  ' "$AGENT_YAML" 2>/dev/null)"
+  SKILL_IDS=()
+  while IFS= read -r raw_line; do
+    [ -z "$raw_line" ] && continue
+    stripped="$(printf '%s' "$raw_line" | sed -E 's/^[[:space:]]*-[[:space:]]*//; s/^[[:space:]]*skills:[[:space:]]*\[?//; s/\]?[[:space:]]*$//')"
+    while IFS= read -r item; do
+      item="$(printf '%s' "$item" | sed -E "s/^[[:space:]]+//; s/[[:space:]]+\$//; s/[\"']//g")"
+      [ -n "$item" ] && SKILL_IDS+=("$item")
+    done <<< "$(printf '%s' "$stripped" | tr ',' '\n')"
+  done <<< "$SKILLS_BLOCK"
+
+  if [ "${#SKILL_IDS[@]}" -gt 0 ]; then
+    mkdir -p "$SEAT_DIR/skills"
+    for skill_id in "${SKILL_IDS[@]}"; do
+      skill_src="$KIMCHI_GLOBAL_HARNESS_DIR/skills/$skill_id"
+      skill_link="$SEAT_DIR/skills/$skill_id"
+      if [ -d "$skill_src" ] && [ ! -e "$skill_link" ]; then
+        ln -s "$skill_src" "$skill_link"
+      elif [ ! -d "$skill_src" ]; then
+        echo "openrig-kimchi-launch: agent.yaml declares skill '$skill_id', not found at $skill_src - skipping" >&2
+      fi
+    done
   fi
-}
+  # Empty/absent list -> no skills/ dir created at all, matching this seat's
+  # own declared profile rather than silently granting the whole catalog.
+fi
+
+# trust.json pre-seed (2026-12-10): kimchi's ProjectTrustStore(agentDir).get(cwd)
+# reads $SEAT_DIR/trust.json, keyed by absolute path -> true (verified against
+# kimchi's src/project-trust.ts and a hand-written trust.json in a probe seat's
+# isolated agent-dir, which fully prevented the interactive trust prompt on next
+# launch). Without this, a fresh seat blocks on that prompt, which cannot be
+# driven via rig send (auto-mode correctly refuses --dangerously-interact
+# without explicit user authorization each time).
+#
+# Always trust the seat's own cwd. Also read an optional sibling file next to
+# agent.yaml, kimchi-trusted-folders.json (array of absolute paths), same
+# "omit to keep default" convention as kimchi-permissions.json/
+# kimchi-models.json below. Only pre-seed if trust.json doesn't exist yet -
+# never overwrite a file an interactive run or a manual edit may have added
+# further decisions to.
+TRUST_JSON="$SEAT_DIR/trust.json"
+if [ ! -e "$TRUST_JSON" ]; then
+  AGENT_TRUSTED_FOLDERS_JSON="$(dirname "$AGENT_YAML")/kimchi-trusted-folders.json"
+  python3 -c '
+import json, os, sys
+cwd, sibling_file = sys.argv[1], sys.argv[2]
+paths = [cwd]
+if os.path.isfile(sibling_file):
+    with open(sibling_file) as f:
+        paths.extend(json.load(f))
+json.dump({p: True for p in paths}, sys.stdout, indent=2)
+print()
+' "$PWD" "$AGENT_TRUSTED_FOLDERS_JSON" > "$TRUST_JSON"
+fi
+
+# ferment mode default (2026-12-10, maintainer's request): kimchi's `ferment`
+# extension ("guided project workflow tools") is enabled by default in the
+# GLOBAL settings (~/.config/kimchi/harness/settings.json), which an
+# OpenRig seat would otherwise inherit since its own per-seat settings.json
+# (confirmed NOT symlinked - see the cred_file loop above) has no `resources`
+# block of its own. Disable it by default for OpenRig-managed seats; an
+# optional sibling file next to agent.yaml, kimchi-ferment-enabled.json
+# (bare `true`/`false`, or `{"enabled": true}`), opts a specific seat back
+# in. Never clobbers an existing explicit resources["extensions.ferment"]
+# choice already in the seat's settings.json, and never touches any other
+# key in that file - same merge discipline as the trust.json pre-seed above.
+# The global settings.json (personal/interactive kimchi) is never touched.
+SEAT_SETTINGS_JSON="$SEAT_DIR/settings.json"
+AGENT_FERMENT_ENABLED_JSON="$(dirname "$AGENT_YAML")/kimchi-ferment-enabled.json"
+python3 -c '
+import json, os, sys
+
+settings_path, override_path = sys.argv[1], sys.argv[2]
+
+def read_override_enabled(path):
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        data = json.load(f)
+    if isinstance(data, bool):
+        return data
+    if isinstance(data, dict):
+        return bool(data.get("enabled"))
+    return None
+
+settings = {}
+if os.path.isfile(settings_path):
+    with open(settings_path) as f:
+        settings = json.load(f)
+
+resources = settings.setdefault("resources", {})
+if "extensions.ferment" not in resources:
+    override = read_override_enabled(override_path)
+    resources["extensions.ferment"] = override if override is not None else False
+
+with open(settings_path, "w") as f:
+    json.dump(settings, f, indent=2)
+    f.write("\n")
+' "$SEAT_SETTINGS_JSON" "$AGENT_FERMENT_ENABLED_JSON"
+
+# herdr status-reporting parity (2026-12-10): symlink (never copy) the
+# herdr-kimchi bridge extension into this seat's isolated extensions/ dir, same
+# idiom as the skills loadout above. The extension self-gates on HERDR_ENV/
+# HERDR_SOCKET_PATH/HERDR_PANE_ID and is a harmless no-op when they're unset -
+# confirmed those three vars are NOT present on the OpenRig-managed tmux
+# socket today (OpenRig seats run under plain tmux, not herdr, as of this
+# writing), so no further env wiring is needed yet; re-check if OpenRig ever
+# starts running seats inside herdr panes instead.
+HERDR_EXTENSION_SRC="$KIMCHI_GLOBAL_HARNESS_DIR/extensions/herdr-agent-state.ts"
+if [ -f "$HERDR_EXTENSION_SRC" ]; then
+  mkdir -p "$SEAT_DIR/extensions"
+  HERDR_EXTENSION_LINK="$SEAT_DIR/extensions/herdr-agent-state.ts"
+  [ -e "$HERDR_EXTENSION_LINK" ] || ln -s "$HERDR_EXTENSION_SRC" "$HERDR_EXTENSION_LINK"
+fi
 
 # PATH fix (2026-11-26): the daemon's own spawn environment for a seat does
 # not carry the interactive shell's PATH (confirmed live: priming failed with
@@ -77,42 +248,50 @@ if [ -z "$KIMCHI_BIN" ]; then
   exit 1
 fi
 
-# Startup/guidance delivery (2026-11-20 fix, cwd-independence fix 2026-11-23):
-# kimchi is built on @earendil-works/pi-coding-agent, which reads an
-# AGENTS.md/CLAUDE.md from KIMCHI_CODING_AGENT_DIR as a "global" instructions
-# file, separate from and in addition to whatever project-local AGENTS.md/
-# CLAUDE.md it reads read-only by walking the real worktree's cwd upward. This
-# writes into SEAT_DIR (= KIMCHI_CODING_AGENT_DIR), never into cwd - so a real
-# task worker's own committed worktree AGENTS.md is never touched or
-# duplicated; kimchi reaches it on its own via that upward walk.
+# Record which binary a launch actually ran against (2026-12-10): a kimchi
+# rebase previously replaced the global binary underneath a live seat with no
+# record of which binary a given launch ran against, requiring manual
+# forensic reconstruction to even notice. Cheap, high-value for debugging.
+KIMCHI_BIN_SHA256="$(shasum -a 256 "$KIMCHI_BIN" | awk '{print $1}')"
+
+# Startup/guidance delivery via kimchi's context/ directory (2026-11-20:
+# first landed as a hand-maintained AGENTS.md concatenation; retired
+# 2026-11-26 once kimchi's own context/ support - PR8/#6, cherry-picked onto
+# local as 4fd665cde - was confirmed working end to end: a real pty run with
+# marker strings in both role.md and a symlinked culture.md showed the
+# model's actual system prompt containing both, labeled "### Global: role"
+# and "### Global: culture" exactly as kimchi's own prompt-enrichment
+# produces them. Never run both mechanisms at once - context/ is strictly
+# better (per-file labeling, symlink-transparent, reloaded fresh every turn
+# per kimchi's own before_agent_start hook) and AGENTS.md's merge/.local.md
+# fallback logic has no reason to exist alongside it.
 #
-# OPENRIG_FIRST_INPUT already carries OpenRig's merged startup turn (guidance/
-# role file + durable-obligation text + any orientation challenge) when
-# first_input is declared; persisting it into SEAT_DIR's AGENTS.md means every
-# future launch/resume gets it automatically via kimchi's own global-file
-# mechanism, not just the one conversational turn it was first typed into
-# (which is easy to lose in scrollback and never seen again after that turn).
+# role.md is a REAL per-seat-unique file, not shared - OPENRIG_FIRST_INPUT's
+# content written in the shape context/ expects (one named file per tier;
+# kimchi's own prompt-enrichment reloads every turn from disk, so this
+# needn't be re-derived on resume either).
 #
-# Merge, never clobber (2026-11-20 fix, refined same day): every protocol run
-# so far used a fresh, empty $SEAT_DIR, so an unconditional overwrite never
-# collided with anything - but a pre-existing SEAT_DIR AGENTS.md (e.g. a
-# hand-authored global one for this seat) must not be silently destroyed.
-#
-# So a pre-existing, foreign AGENTS.md is never touched at all. OpenRig's
-# block goes in AGENTS.local.md instead - the existing .local.md convention
-# for per-seat, gitignored overrides (matches CLAUDE.local.md, already in
-# this machine's git-exclude list for the same reason). This works cleanly
-# because kimchi's own context-files.ts ALREADY concatenates a primary file
-# with its .local.md variant when both exist (`${primary}\n\n${local}`,
-# verified by reading the source, 2026-11-20) - no include syntax is needed
-# or exists; the seat's own AGENTS.md content reaches the agent either way.
-#
-# Only when AGENTS.md doesn't exist yet in SEAT_DIR (the common case - a fresh
-# per-seat state dir with nothing hand-authored) does OpenRig write directly
-# into AGENTS.md - there's no foreign file to protect, and it keeps the simple
-# case simple. Once OpenRig creates it, the managed-block marker is what tells
-# a later launch "this AGENTS.md is ours to manage" rather than "this is a
-# foreign file, use .local.md".
+# culture.md is symlinked (never copied) to the one canonical rig-level file
+# - checked via `rig export kernel`, not guessed: culture_file: culture/
+# CULTURE.md relative to the workspace root, i.e.
+# $OPENRIG_HOME/workspace/<rig>/culture/CULTURE.md. Every seat in the rig
+# then shares identical culture content and stays in sync automatically on
+# every turn (kimchi re-reads context/*.md fresh each turn, confirmed by the
+# kimchi session from prompt-enrichment.ts) - no re-launch needed when the
+# rig's culture file changes.
+CONTEXT_DIR="$SEAT_DIR/context"
+mkdir -p "$CONTEXT_DIR"
+
+if [ -n "${OPENRIG_FIRST_INPUT:-}" ] && [ -r "${OPENRIG_FIRST_INPUT:-}" ]; then
+  cp "$OPENRIG_FIRST_INPUT" "$CONTEXT_DIR/role.md"
+fi
+
+RIG_CULTURE_FILE="${OPENRIG_HOME:-$HOME/.openrig}/workspace/$AGENT_RIG/culture/CULTURE.md"
+if [ -f "$RIG_CULTURE_FILE" ]; then
+  rm -f "$CONTEXT_DIR/culture.md"
+  ln -s "$RIG_CULTURE_FILE" "$CONTEXT_DIR/culture.md"
+fi
+
 # MCP config (2026-11-23, moved onto --launch-overlay 2026-11-26): kimchi's
 # own project-level MCP source IS literally `.mcp.json` at cwd (its own error
 # text points there: "Add your servers to .mcp.json (project)..."), the SAME
@@ -142,107 +321,94 @@ fi
 # rather than being handed an empty override.
 # $PWD is the pane's real cwd here: this script never `cd`s (see the
 # cwd-independence fix above), so it's exactly the member spec's declared cwd.
+#
+# Permissions overlay (2026-11-26): the overlay's `permissions` field takes
+# the same {defaultMode, allow: [...], deny: [...]} rule-file shape
+# --permissions-config already expects (locked/standard/open case only -
+# builtin:yolo/auto still need the standalone --yolo/--auto flags, not used
+# here). Sourced from a seat-specific file living alongside its own
+# agent.yaml ($AGENT_YAML's directory) - e.g.
+# .openrig/agents/<logical-id>/kimchi-permissions.json - rather than the
+# global ~/.config/kimchi/harness/permissions.json, which is the maintainer's
+# own personal interactive session's grant list (jira/review tooling), not an
+# orchestrator role's. Absent file -> no permissions field at all, same
+# "omit to keep normal configuration" rule as the mcp field below; a seat
+# with nothing declared gets kimchi's own default prompting, not a silent
+# grant.
 LAUNCH_OVERLAY_ARGS=()
+OVERLAY_PARTS=()
+
 PROJECT_MCP_JSON="$PWD/.mcp.json"
 if [ -f "$PROJECT_MCP_JSON" ]; then
+  OVERLAY_PARTS+=("\"mcp\":$(cat "$PROJECT_MCP_JSON")")
+fi
+
+AGENT_PERMISSIONS_JSON="$(dirname "$AGENT_YAML")/kimchi-permissions.json"
+if [ -f "$AGENT_PERMISSIONS_JSON" ]; then
+  OVERLAY_PARTS+=("\"permissions\":$(cat "$AGENT_PERMISSIONS_JSON")")
+fi
+
+# Per-seat model list (2026-12-01): kimchi's live model-selection mechanism is
+# CLI-only - `--model <id>` pins one exact model, `--models <a,b>` gives
+# auto/auto-beta a pool to pick from (confirmed in kimchi's cli-args.ts,
+# CACHEABLE_OPTION_NAMES). settings.json's multiModel/defaultModel:"multi-model"
+# is a legacy Kimchi Studio pairing kimchi is actively retiring
+# (dropRetiredMultiModelArg strips it) - not used here. --launch-overlay has
+# no `models` field, so this is a separate sibling file next to agent.yaml,
+# same "omit the field to keep normal configuration" rule as permissions/mcp
+# above: no kimchi-models.json -> no model args at all, kimchi's own default
+# applies.
+AGENT_MODELS_JSON="$(dirname "$AGENT_YAML")/kimchi-models.json"
+MODEL_ARGS=()
+if [ -f "$AGENT_MODELS_JSON" ]; then
+  MODEL_ID="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+print(d.get("model") or "")
+' "$AGENT_MODELS_JSON" 2>/dev/null)"
+  MODELS_LIST="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+print(",".join(d.get("models") or []))
+' "$AGENT_MODELS_JSON" 2>/dev/null)"
+  if [ -n "$MODEL_ID" ]; then
+    MODEL_ARGS+=(--model "$MODEL_ID")
+  fi
+  if [ -n "$MODELS_LIST" ]; then
+    MODEL_ARGS+=(--models "$MODELS_LIST")
+  fi
+fi
+
+if [ "${#OVERLAY_PARTS[@]}" -gt 0 ]; then
   OVERLAY_FILE="$SEAT_DIR/launch-overlay.json"
-  printf '{"mcp":%s}' "$(cat "$PROJECT_MCP_JSON")" > "$OVERLAY_FILE"
+  (IFS=,; printf '{%s}' "${OVERLAY_PARTS[*]}") > "$OVERLAY_FILE"
   LAUNCH_OVERLAY_ARGS=(--launch-overlay "$OVERLAY_FILE")
 fi
-
-OPENRIG_AGENTS_MD_START="<!-- openrig-kimchi-launch:managed-start (do not edit; replaced on every launch) -->"
-OPENRIG_AGENTS_MD_END="<!-- openrig-kimchi-launch:managed-end -->"
-
-determine_agents_target() {
-  local dir="$1"
-  local agents_md="$dir/AGENTS.md"
-  if [ ! -f "$agents_md" ] || grep -qF "$OPENRIG_AGENTS_MD_START" "$agents_md"; then
-    printf '%s' "$agents_md"
-  else
-    printf '%s' "$dir/AGENTS.local.md"
-  fi
-}
-
-write_managed_agents_md() {
-  local target="$1" payload_file="$2" tmp
-  tmp="$(mktemp)"
-  if [ -f "$target" ] && grep -qF "$OPENRIG_AGENTS_MD_START" "$target"; then
-    # Re-launch: replace only the managed block, keep everything before and after it.
-    awk -v start="$OPENRIG_AGENTS_MD_START" '
-      { print } $0 == start { exit }
-    ' "$target" > "$tmp"
-    cat "$payload_file" >> "$tmp"
-    printf '\n%s\n' "$OPENRIG_AGENTS_MD_END" >> "$tmp"
-    awk -v end="$OPENRIG_AGENTS_MD_END" '
-      found { print; next } $0 == end { found=1 }
-    ' "$target" >> "$tmp"
-  else
-    # First launch: preserve any pre-existing content, append the managed block after it.
-    if [ -f "$target" ]; then
-      cat "$target" > "$tmp"
-      printf '\n\n' >> "$tmp"
-    fi
-    printf '%s\n' "$OPENRIG_AGENTS_MD_START" >> "$tmp"
-    cat "$payload_file" >> "$tmp"
-    printf '\n%s\n' "$OPENRIG_AGENTS_MD_END" >> "$tmp"
-  fi
-  mv "$tmp" "$target"
-}
-
-if [ -n "${OPENRIG_FIRST_INPUT:-}" ] && [ -r "${OPENRIG_FIRST_INPUT:-}" ]; then
-  write_managed_agents_md "$(determine_agents_target "$SEAT_DIR")" "$OPENRIG_FIRST_INPUT"
-fi
-
-SESS_ROOT="$HOME/.config/kimchi/harness/sessions"
-# kimchi's cwd->subfolder encoding is non-obvious to reverse-engineer (observed
-# double-dash wrapping, not a plain '/'->'-' replace) - rather than guess it,
-# diff the whole sessions tree recursively. Each seat's cwd is unique, so at
-# most one new file appears anywhere in the tree regardless of which subfolder
-# it lands in.
 
 if [ -n "${OPENRIG_RESUME_REF:-}" ]; then
   # Resume: let kimchi itself judge whether the session exists. A missing
   # session is refused with a clean nonzero exit and no new file - never
   # silently replaced with a fresh one.
   if [ -n "${OPENRIG_LAUNCH_RESULT:-}" ]; then
-    printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","nativeRef":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
-      "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$OPENRIG_RESUME_REF" > "$OPENRIG_LAUNCH_RESULT"
+    printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","nativeRef":"%s","kimchiBinarySha256":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
+      "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$OPENRIG_RESUME_REF" "$KIMCHI_BIN_SHA256" > "$OPENRIG_LAUNCH_RESULT"
   fi
-  exec "$KIMCHI_BIN" --session "$OPENRIG_RESUME_REF" --no-auto-update "${AGENT_DIR_ARGS[@]}" "${LAUNCH_OVERLAY_ARGS[@]}"
+  exec "$KIMCHI_BIN" --session "$OPENRIG_RESUME_REF" --mode text --no-auto-update "${LAUNCH_OVERLAY_ARGS[@]+"${LAUNCH_OVERLAY_ARGS[@]}"}" "${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"}"
 fi
 
-# Fresh launch: prime a session non-interactively to learn its id, then exec
-# the real interactive process attached to it.
-mkdir -p "$SESS_ROOT"
-BEFORE="$(find "$SESS_ROOT" -name '*.jsonl' 2>/dev/null | sort)"
-
-PRIME_TEXT="(session priming - no reply needed)"
-if [ -n "${OPENRIG_FIRST_INPUT:-}" ] && [ -r "${OPENRIG_FIRST_INPUT:-}" ]; then
-  PRIME_TEXT="$(cat "$OPENRIG_FIRST_INPUT")"
-fi
-
-if ! "$KIMCHI_BIN" -p "$PRIME_TEXT" --mode json --no-auto-update "${AGENT_DIR_ARGS[@]}" "${LAUNCH_OVERLAY_ARGS[@]}" > /dev/null 2>"$SEAT_DIR/.priming-error.log"; then
-  fail_launch_result "priming call failed, see $SEAT_DIR/.priming-error.log"
-  echo "openrig-kimchi-launch: priming call failed" >&2
-  cat "$SEAT_DIR/.priming-error.log" >&2
-  exit 1
-fi
-
-AFTER="$(find "$SESS_ROOT" -name '*.jsonl' 2>/dev/null | sort)"
-NEW_FILE="$(comm -13 <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") | head -1)"
-
-if [ -z "$NEW_FILE" ]; then
-  fail_launch_result "no new session file found after priming call"
-  echo "openrig-kimchi-launch: expected exactly one new session file, found none" >&2
-  exit 1
-fi
-
-# Filename shape: <timestamp>_<uuid>.jsonl - the uuid is kimchi's session id.
-SESSION_ID="$(basename "$NEW_FILE" .jsonl | sed 's/^[^_]*_//')"
+# Fresh launch (2026-11-26 redesign): --session-id assigns the id up front,
+# live-verified end to end against the real TUI/print path (not just ACP) -
+# no priming call, no filesystem-diff guesswork, one exec. OPENRIG_LAUNCH_ATTEMPT
+# is already a UUID the daemon mints per launch attempt; reuse it directly as
+# the session id rather than minting a second one, falling back to uuidgen
+# only if that var is somehow absent.
+SESSION_ID="${OPENRIG_LAUNCH_ATTEMPT:-$(uuidgen | tr '[:upper:]' '[:lower:]')}"
 
 if [ -n "${OPENRIG_LAUNCH_RESULT:-}" ]; then
-  printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","nativeRef":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
-    "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$SESSION_ID" > "$OPENRIG_LAUNCH_RESULT"
+  printf '{"format":1,"attempt":"%s","harness":"kimchi-tui","nativeRef":"%s","kimchiBinarySha256":"%s","producer":"openrig-kimchi-launch 0.1"}\n' \
+    "${OPENRIG_LAUNCH_ATTEMPT:-unknown}" "$SESSION_ID" "$KIMCHI_BIN_SHA256" > "$OPENRIG_LAUNCH_RESULT"
 fi
 
-exec "$KIMCHI_BIN" --session "$SESSION_ID" --no-auto-update "${AGENT_DIR_ARGS[@]}" "${LAUNCH_OVERLAY_ARGS[@]}"
+exec "$KIMCHI_BIN" --session-id "$SESSION_ID" --mode text --no-auto-update "${LAUNCH_OVERLAY_ARGS[@]+"${LAUNCH_OVERLAY_ARGS[@]}"}" "${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"}"

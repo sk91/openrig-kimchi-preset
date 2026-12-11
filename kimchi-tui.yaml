@@ -1,21 +1,31 @@
-# Community-harness preset for kimchi's own interactive terminal UI (not protocol: pi-rpc -
-# this runs kimchi's interactive TUI via a real launcher, screen-read activity, not its headless
-# --mode rpc form). Upgraded 2026-11-20 for the throwaway kimchi-harness-test protocol run: see
-# openrig-kimchi-launch and that run's protocol doc for what was actually checked live vs.
-# assumed. Moved into its own package at ~/projects/openrig-kimchi-preset (2026-11-23), per
-# OpenRig's community-harness contribution model: write + test locally, then publish the preset
-# and launcher in your own package. Symlinked from $OPENRIG_HOME/community-harnesses/ so OpenRig
-# can discover it (rig community-harness list only scans that directory directly).
+# Community-harness preset for kimchi's own interactive terminal UI (not protocol: pi-rpc - this
+# runs kimchi's interactive TUI via a real launcher, screen-read activity, not its headless
+# --mode rpc/acp form). Originally written 2026-11-18, verified live 2026-11-20 against a
+# throwaway test rig, then fully redesigned 2026-11-26 once kimchi gained --agent-dir,
+# --launch-overlay, a working --session-id, and context/ directory support. See
+# kimchi-tui-protocol.md for the mechanism and verification evidence. Moved into its own package
+# at ~/projects/openrig-kimchi-preset (2026-11-23), per OpenRig's community-harness contribution
+# model: write + test locally, then publish the preset and launcher in your own package.
+# Installed into $OPENRIG_HOME/community-harnesses/ by setup.sh so OpenRig can
+# discover it (rig community-harness list only scans that directory directly).
+# setup.sh renders this file's `command:` with the absolute path of this
+# checkout's launcher; the launcher and protocol doc are symlinked as-is.
 format: 1
 name: kimchi-tui
-command: /Users/sk91/projects/openrig-kimchi-preset/openrig-kimchi-launch
-maintainer: sk91 (local, unpublished - see README for the publish plan)
+command: __PRESET_DIR__/openrig-kimchi-launch
+maintainer: sk91
 limits:
-  - "checked once (2026-11-20, kimchi 1.34.3) against a throwaway test rig - not the full promotion-test checklist"
-  - "session isolation is cwd-based, not KIMCHI_CODING_AGENT_DIR (verified not to affect session storage) - the launcher cds into a per-seat directory; two seats must never share one"
+  - "verified 2026-11-26 against a local kimchi build with PR2/PR4/PR6 cherry-picked (skills-dir threading, --launch-overlay, context/ directory) plus upstream KIMCHI_CODING_AGENT_DIR (#1892) - not upstream kimchi, and not the full promotion-test checklist"
+  - "session isolation is cwd-based (the member spec's own declared cwd, never changed by the launcher) - two seats must never share one cwd"
   - "activity is screen-read only (no runner); a quiet prompt reads unknown, never idle"
   - "approvals and any dialog not recognized by OpenRig are answered in the pane itself, not through rig send"
-  - "fresh launch costs one extra non-interactive LLM call (the priming call that establishes the session id) before the interactive pane starts"
+  - "no --yolo/--auto passed - OpenRig hands community-harness launchers no permission_policy data today, so kimchi's own default permission mode applies"
+  - "per-seat model selection is a separate sibling file (kimchi-models.json next to agent.yaml, {model, models} - both optional), not part of --launch-overlay (which has no models field) - absent file means kimchi's own default model applies; verified 2026-12-01 via a real exec against a fake kimchi binary (argv capture), covering --model-only, --models-only, both together, and the no-file case, on both the fresh-launch and resume code paths"
+  - "2026-12-10: agent-dir isolation now via KIMCHI_CODING_AGENT_DIR env var (upstream #1892), not --agent-dir - drops the dependency on carrying PR1 in the fork; same isolation behavior as before"
+  - "2026-12-10: trust.json is pre-seeded under $SEAT_DIR (always the seat's cwd, plus an optional sibling kimchi-trusted-folders.json next to agent.yaml, same convention as kimchi-permissions.json/kimchi-models.json) only when it doesn't already exist, so a fresh seat never blocks on kimchi's interactive trust prompt - a persisted manual decision is never overwritten"
+  - "2026-12-10: OPENRIG_LAUNCH_RESULT now records kimchiBinarySha256 (sha256 of the resolved $KIMCHI_BIN at launch time), so a binary swap underneath a live seat is attributable after the fact"
+  - "2026-12-10: herdr-agent-state.ts is symlinked into $SEAT_DIR/extensions/ for status-reporting parity with personal kimchi sessions, but is a no-op today - HERDR_ENV/HERDR_SOCKET_PATH/HERDR_PANE_ID are not present on the OpenRig-managed tmux socket (seats run under plain tmux, not herdr); re-check if that ever changes"
+  - "2026-12-10: kimchi's ferment extension (resources['extensions.ferment']) defaults to disabled for OpenRig-managed seats, overriding the global settings.json default of enabled - opt a specific seat back in with an optional sibling kimchi-ferment-enabled.json next to agent.yaml (bare true/false or {\"enabled\": true}); never overwrites an explicit choice already present in the seat's own settings.json, and never touches the global settings.json"
 launch_result: true
 first_input: true
 resume: true

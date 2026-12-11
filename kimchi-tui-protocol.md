@@ -1,141 +1,283 @@
-# Kimchi community-harness seat: test protocol and results
-
-Run against disposable throwaway rigs (`kimchi-harness-test`, then `kimchi-harness-test2` after
-the startup-delivery fix below), 2026-11-20, kimchi 1.34.3, OpenRig daemon live at time of test.
-Kept here (not in the project repo) since it documents the `community-harnesses/kimchi-tui.yaml`
-preset and `openrig-kimchi-launch` launcher living in this same directory, not a
-dashi/pkb/cast-specific decision.
+# kimchi-tui protocol: mechanism and verification
 
 ## Scope
 
-Covers managing **new** kimchi-backed seats under OpenRig (declared `runtime: kimchi-tui` from
-launch). Does **not** cover adopting kimchi's already-running sessions - that's a different,
-explicitly descoped problem (the original runtime-misidentification bug during `rig
-discover`/`rig adopt`, which this mechanism sidesteps for fresh launches but does not fix).
+This document describes launching **new** kimchi-backed OpenRig seats declared
+with `runtime: kimchi-tui`. It covers the preset and launcher in this
+repository, not an OpenRig built-in runtime.
 
-## Mechanism summary
+It does **not** cover adopting an already-running kimchi session. The runtime
+misidentification encountered during `rig discover` or `rig adopt` is a
+separate problem, explicitly descoped here: declaring a new seat with this
+preset avoids that path but does not fix adoption.
 
-kimchi auto-generates a session id with no caller-supplied name (unlike Hermes/OpenClaw's
-`names_conversation`). The preset declares `launch_result: true`: on a fresh launch, the launcher
-runs kimchi non-interactively once (`kimchi -p "<first input>" --mode json`) to prime a session,
-diffs `~/.config/kimchi/harness/sessions/` (recursively - kimchi's cwd-to-subfolder encoding
-wraps the path in double dashes and isn't worth reverse-engineering) to find the new session file,
-reports its UUID as `nativeRef`, then execs `kimchi --session <uuid>` for the real interactive
-pane. On resume, it skips priming and execs straight to `--session "$OPENRIG_RESUME_REF"`.
+The mechanism below is current as of **2026-12-10**. Verification used the
+[`sk91/kimchi` `local` branch](https://github.com/sk91/kimchi/tree/local),
+which contains fixes not yet all available upstream, rather than upstream
+kimchi as a whole. Agent-directory isolation itself now uses upstream kimchi's
+`KIMCHI_CODING_AGENT_DIR` mechanism (#1892). This preset has not completed the
+full OpenRig community-harness promotion-test checklist.
 
-Key fact that shaped the design: **`KIMCHI_CODING_AGENT_DIR` does not affect session storage** -
-sessions are namespaced purely by the process's cwd. Per-seat isolation is therefore done by `cd`
-into a dedicated per-seat directory before exec, not by that env var.
+## Current mechanism
 
-**Startup/guidance delivery (added 2026-11-20, after the initial run below):** kimchi is built
-directly on the `@earendil-works/pi-coding-agent` library, which walks from the process's cwd up
-to the filesystem root reading `AGENTS.md`/`CLAUDE.md` (+ `.local.md` variants) into its system
-prompt on **every** launch - not a one-time thing. The launcher now writes
-`OPENRIG_FIRST_INPUT`'s content (OpenRig's already-merged startup/guidance turn, when
-`first_input` is declared) to `$SEAT_DIR/AGENTS.md` before priming/exec. This makes guidance
-persistent and reloaded on every future launch and resume, instead of a single conversational turn
-that's easy to lose in scrollback. This is a launcher-side fix with no OpenRig-side dependency -
-revises the original check #5 result below from "correctly unsupported" to "now supported."
+The launcher performs the following steps in order. It uses Bash with
+`set -euo pipefail`; `python3`, `kimchi`, and the `rig`-provided OpenRig
+environment are hard requirements of the running preset.
 
-## Protocol and results
+1. **Preserve the seat cwd and derive its state paths.** OpenRig has already
+   placed the pane at the member spec's required `cwd`; the launcher never
+   changes it. kimchi namespaces session files by cwd, so distinct seat cwds
+   provide session isolation independently of the agent-state directory.
+   `OPENRIG_SESSION_NAME` normally has the form `<logical-id>@<rig>` and is
+   defaulted once to `default` for `set -u` safety. The launcher creates:
 
-| # | Check | Result | Evidence |
-|---|---|---|---|
-| 1 | Launch succeeds, lands in a real running harness, not a shell | **PASS** (after one launcher bug-fix) | `rig capture` showed kimchi's live TUI (`ask anything`, model/context line), not a shell prompt |
-| 2 | `rig ps` shows correct runtime label | **PASS** | `runtime: "kimchi-tui"`, `communityHarness` block populated with the preset's declared fields |
-| 3 | `rig capture` reads real harness output | **PASS** | Captured kimchi's rendered pane content throughout the run |
-| 4 | `rig send` delivery is received and actually answered, not just typed | **PASS** | Sent "What color is the sky... one word", kimchi answered "Blue" (content-correct, not an echo) |
-| 5 | Startup/guidance file delivery | **PASS (after the launcher fix)** | Initial run: OpenRig's own launch warning ("5 not delivered") looked like a hard limit. Re-tested with a real role.md containing a marker ("PINEAPPLE-42") and the AGENTS.md launcher fix: fresh turn (not the priming turn) recalled the marker unprompted, and its own thinking trace cited "my instructions say to answer with exactly that string" - confirming it's reading AGENTS.md as system-prompt context, not just remembering the priming turn. OpenRig's launch-time warning about undelivered startup *files* still fires (it's about OpenRig's own file-projection mechanism, which this bypasses entirely) but the actual guidance content now reaches the seat and persists. |
-| 6 | Session identity reported | **PASS, with a caveat** | `identity: "reported by its launcher, not observed"`, `resumeTokenPresent: true` - but see Finding 2 below: timing-flaky on a loaded launch |
-| 7a | Resume reopens the *same* session (not a new one) | **PASS** | Told it a secret word pre-teardown; after `rig down` + `rig up --existing` -> `fully_restored` / `probe.seat: resumed`; asked for the word back, got it correctly (`ZEBRA-7`) |
-| 7c | Resume after the AGENTS.md fix: no regression | **PASS** | Re-ran the resume round-trip against `kimchi-harness-test2` after adding the AGENTS.md write - `fully_restored`/`resumed`, AGENTS.md on disk unchanged, re-asked for the role.md marker post-resume, still answered correctly (`PINEAPPLE-42`) |
-| 7b | A bad/missing resume ref is refused, never silently replaces the session | **PASS** | Raw kimchi test: `kimchi --session 00000000-...` -> "No session found matching..." exit 1, no new file created |
-| 8 | Teardown actually kills the harness process, not just the pane | **PASS** | Confirmed via `ps` that the specific session's `kimchi --session <uuid>` process was gone after `rig down` (had to filter out dozens of unrelated live kimchi sessions elsewhere on the machine by PID/session-id, not just `pgrep kimchi`) |
+   ```bash
+   SESSION_NAME="${OPENRIG_SESSION_NAME:-default}"
+   SEAT_DIR="${OPENRIG_SEAT_STATE_DIR:-$HOME/.openrig/state/kimchi/$SESSION_NAME}"
+   ```
 
-## Findings worth keeping for next time
+   A helper writes a named error to `OPENRIG_LAUNCH_RESULT` when launch setup
+   can fail before kimchi starts. The launcher checks for `python3` up front
+   and exits with a clear error if it is unavailable.
 
-1. **The barebones preset that already existed here (`kimchi-tui.yaml`, written 2026-11-18 for a
-   since-abandoned adoption test) had no launcher and declared neither `launch_result` nor
-   `names_conversation`.** That's why identity/resume never worked for it - not a kimchi
-   limitation, just an unfinished preset. This run upgraded it in place.
-2. **`launch_result` capture is timing-flaky on a cold/loaded kimchi launch.** The priming call's
-   own context assembly (observed: a ~65K-char system prompt, 100+ skills loaded) plus the LLM
-   round-trip occasionally exceeds OpenRig's 20-second launch_result wait window. One launch in
-   this run reported "its launch identity is unavailable ... wasn't written" even though the
-   launcher's record was written moments later with correct content - just too late for OpenRig
-   to see it. The mechanism is correct; it's a race against kimchi's own startup cost. Worth
-   re-checking after a kimchi update, or lightening the priming call's context if this recurs.
-   Same root cause nearly produced a false failure in check #1's first attempt (unrelated
-   directory-encoding bug, since fixed - see #3 below).
-3. **Don't try to reverse-engineer kimchi's cwd->session-subfolder encoding.** First launcher
-   version guessed a plain `/` -> `-` replace and failed silently (diffed an empty, wrong
-   directory every time). Observed real encoding wraps the path in double dashes at both ends
-   (e.g. `/Users/sk91/.openrig/workspace/kernel` -> `--Users-sk91-.openrig-workspace-kernel--`),
-   which isn't worth depending on. Fixed by diffing the whole sessions tree recursively instead -
-   simpler and robust to any future encoding change.
-4. **The `launch_result` JSON's `"harness"` field must exactly match the preset's `name:` field**
-   (`kimchi-tui`, not the underlying binary name `kimchi`) - OpenRig checks it and reports
-   "launch identity is unavailable ... names harness X, not Y" otherwise. Easy copy-paste mistake
-   from the Cursor example (which happens to share its preset name and command name).
-5. **`$TMPDIR` resolved to two different real paths in this session depending on whether the
-   sandbox override was active** (`/tmp/claude-501` sandboxed vs. the real macOS
-   `/var/folders/.../T/` with the override) - cost real time chasing a phantom "schema validation
-   bug" in `rig spec validate` that was actually just validating a nonexistent file at the wrong
-   path. Not a kimchi or OpenRig finding, but worth remembering for future throwaway-rig work:
-   pin one hardcoded absolute path for the whole test, don't rely on `$TMPDIR` resolving
-   consistently across sandboxed and unsandboxed tool calls in the same session.
-6. **A disposable test seat's own internal tool-permission prompts (inside kimchi itself, e.g.
-   "allow bash?") are fine to drive directly as the test operator** - unlike a real production
-   peer's interactive prompt, this isn't a decision that needs to stay someone else's to make.
-7. **`protocol: pi-rpc` does not apply to kimchi, despite kimchi being built on the same
-   `@earendil-works/pi-coding-agent` library Pi uses.** Checked `~/cast/kimchi`'s source: its
-   `--mode rpc` is kimchi's own ACP server (`src/modes/acp/server.ts`) with a flag set, not Pi's
-   bespoke CLI/JSONL RPC contract - and `kimchi --help` has no `--session-dir`/`--name` flags,
-   which `protocol: pi-rpc` requires (it spawns the fork under OpenRig's own Pi runner with Pi's
-   exact core CLI arguments). An ACP-based integration might be a real future alternative to the
-   `launch_result`/screen-scraping approach here, but that's a separately-scoped, more involved
-   piece of work, not a drop-in swap.
-8. **The AGENTS.md startup-delivery mechanism was found by reading kimchi's own source**
-   (`~/cast/kimchi/src/extensions/prompt-construction/context-files.ts`:
-   `loadGlobalContextFiles()` + `loadProjectContextFiles(cwd)`, called from
-   `prompt-enrichment.ts`), not from kimchi's public docs or `--help` - worth checking that file
-   again after a kimchi version bump in case the discovery mechanism changes.
-9. **Moving an EXISTING live seat to kimchi-tui needs a pod remove+re-add, not `set-runtime`.**
-   Confirmed on `castai-orchestrator@kernel` (2026-11-20). `rig seat set-runtime --runtime <x>`
-   only accepts `codex`/`claude-code`/`pi` on every released OpenRig version checked (0.7.18-20) -
-   the community-harness-target extension is PR #3585, still open/unmerged upstream. Editing the
-   on-disk pod fragment alone doesn't reach the daemon's live record (`rig export` still showed
-   the old runtime after the edit). `rig import --workspace-only` is unrelated (needs a
-   `workspace:` field, a different concept). `rig import --materialize-only --target-rig <id>`
-   correctly updates topology from a spec but refuses outright if the pod id already exists
-   ("Pod id 'castai' already exists") - no update-in-place, add-only, same as `rig expand`. And a
-   materialize-only node can't `rig seat launch --fresh` afterward ("fresh launch refuses to
-   invent an empty startup policy" - no persisted startup context for a node that's never
-   actually launched).
-   **What works:** `rig shrink <rig> <podNamespace>` (remove the pod - check
-   `rig queue list --destination <seat> --state pending,in-progress,blocked` is empty first, or
-   pass `--fallback <seat>` to reroute), then `rig expand <rig> <pod-fragment-path> --rig-root
-   <dir>` with the fragment already declaring the new runtime - this both re-creates the topology
-   AND launches it in one step, unlike materialize-only. Then `rig edge add <rig> <from> <to>
-   --kind <kind>` to restore any edges the pod's own `edges: []` didn't carry (external,
-   cross-pod edges like a `delegates_to` from another pod aren't part of the removed pod's own
-   fragment and don't survive the shrink). Take a `rig snapshot <rig>` before starting, and
-   confirm the target seat has no live/pending queue obligations before shrinking it - this is a
-   real removal, not a soft operation.
+2. **Isolate kimchi's agent state with an environment variable.** The launcher
+   exports `KIMCHI_CODING_AGENT_DIR="$SEAT_DIR"`; it does not pass
+   `--agent-dir`. This isolates settings, skills, agents, extensions, and
+   credential paths under the seat directory while retaining shared links
+   where explicitly configured below.
 
-## What's NOT covered by this run
+3. **Link shared credentials and model metadata.** When absent from the seat
+   directory, both `auth.json` and `models.json` are symlinked, never copied,
+   from `~/.config/kimchi/harness/`. Existing seat entries are not replaced.
+   Sharing `auth.json` keeps login and token refreshes visible across seats.
+   By contrast, `settings.json` is deliberately per-seat and is never
+   symlinked to the global settings file.
 
-- The full "promotion test" checklist from `community-harness-presets.md` (that's an
-  OpenRig-maintainer decision, out of scope here).
-- Multiple concurrent kimchi seats (only one was ever tested at a time).
-- Any resume across a daemon restart, a host reboot, or a kimchi version upgrade.
-- Whether `approvals`/dialogs kimchi itself raises are recognized correctly by OpenRig's
-  `needsAttention` logic in a long-running (not throwaway) seat.
+4. **Install only the seat's declared skills.** From `SESSION_NAME`, the
+   launcher derives `<logical-id>` and `<rig>`, then looks for:
+
+   ```text
+   ${OPENRIG_HOME:-$HOME/.openrig}/workspace/<rig>/.openrig/agents/<logical-id>/agent.yaml
+   ```
+
+   It reads `profiles.default.uses.skills`, accepting the inline-list and
+   block-list forms used by OpenRig, and symlinks only those skill directories
+   from `~/.config/kimchi/harness/skills/` into `$SEAT_DIR/skills/`. A missing
+   source skill is warned about and skipped. An absent agent file or empty
+   list produces no seat `skills/` directory rather than exposing the whole
+   global catalog. The parser is intentionally narrow, not a general YAML
+   parser. The logical-ID-to-directory match is also an OpenRig convention
+   relied on by the launcher, not a separately supplied path; investigate that
+   mapping if a declared loadout unexpectedly resolves to zero skills.
+
+5. **Pre-seed project trust without overwriting later decisions.** If
+   `$SEAT_DIR/trust.json` does not exist, the launcher writes a JSON object
+   mapping the seat's current absolute cwd to `true`. It also adds paths from
+   the optional `kimchi-trusted-folders.json` beside `agent.yaml`, which must
+   contain an array of absolute paths. This prevents a fresh seat from
+   blocking on kimchi's interactive trust prompt. An existing `trust.json` is
+   left untouched so interactive or manual trust decisions survive relaunch.
+
+6. **Apply the per-seat ferment default.** The launcher merges
+   `resources["extensions.ferment"]` into `$SEAT_DIR/settings.json`. Unless
+   that exact key already exists, it is set to `false`; the optional sibling
+   `kimchi-ferment-enabled.json` can instead supply a bare JSON boolean or an
+   object such as `{"enabled": true}`. Other settings keys and the global
+   `settings.json` are not modified, and an existing explicit per-seat choice
+   is preserved.
+
+7. **Link the herdr status extension when available.** If
+   `~/.config/kimchi/harness/extensions/herdr-agent-state.ts` exists, it is
+   symlinked into `$SEAT_DIR/extensions/` without replacing an existing entry.
+   The extension gates itself on `HERDR_ENV`, `HERDR_SOCKET_PATH`, and
+   `HERDR_PANE_ID`. Those variables are not present for the currently tested
+   OpenRig-managed plain-tmux seats, so the extension is a no-op there. This
+   needs re-checking if OpenRig seats move into herdr-managed panes.
+
+8. **Resolve and identify the exact kimchi binary.** The first executable wins
+   from `$HOME/.local/bin/kimchi`, `/opt/homebrew/bin/kimchi`,
+   `/usr/local/bin/kimchi`, then `command -v kimchi`. This avoids relying on
+   the daemon's spawn `PATH`, which need not match an interactive shell. No
+   binary produces a named launch-result error and a nonzero exit. The
+   launcher records the resolved binary's SHA-256 digest as
+   `kimchiBinarySha256` in `OPENRIG_LAUNCH_RESULT`, making a later binary
+   replacement attributable to a particular launch.
+
+9. **Deliver role and culture through kimchi's `context/` directory.** When
+   `OPENRIG_FIRST_INPUT` names a readable file, its contents are copied to the
+   per-seat `$SEAT_DIR/context/role.md`. If the rig has
+   `workspace/<rig>/culture/CULTURE.md` under `${OPENRIG_HOME:-$HOME/.openrig}`,
+   that file is symlinked as `$SEAT_DIR/context/culture.md`. kimchi reloads
+   context files while rebuilding the prompt, so shared culture edits do not
+   require copying another file into each seat.
+
+10. **Build an optional launch overlay.** If the seat cwd contains
+    `.mcp.json`, its contents become the overlay's `mcp` field. If
+    `kimchi-permissions.json` exists beside `agent.yaml`, its contents become
+    the `permissions` field; this is the source for per-seat permission rules,
+    not the maintainer's global interactive permission list. With either
+    input, the launcher writes `$SEAT_DIR/launch-overlay.json` and passes it as
+    `--launch-overlay`. With neither input, it creates no overlay and passes
+    no overlay flag, leaving kimchi's normal configuration resolution intact.
+    The project worktree is not modified.
+
+11. **Translate optional per-seat model selection into CLI arguments.** A
+    `kimchi-models.json` beside `agent.yaml` may contain `model` and `models`,
+    independently or together:
+
+    ```json
+    {
+      "model": "provider/model-id",
+      "models": ["provider/model-a", "provider/model-b"]
+    }
+    ```
+
+    `model` produces `--model <id>`; `models` produces a comma-joined
+    `--models <a,b>` argument. No file, or empty values, produces no
+    corresponding model argument and leaves kimchi's default in effect. Model
+    selection is not part of `--launch-overlay`, which has no models field.
+    The retired `settings.json` multi-model pairing is not used.
+
+12. **Record identity and exec kimchi once.** On a fresh launch, the launcher
+    reuses `OPENRIG_LAUNCH_ATTEMPT` as the session ID, falling back to a
+    lowercase `uuidgen` value only if that variable is absent. On resume, it
+    uses `OPENRIG_RESUME_REF` verbatim. The effective commands are:
+
+    ```bash
+    # Fresh launch
+    kimchi --session-id "$OPENRIG_LAUNCH_ATTEMPT" \
+      --mode text --no-auto-update \
+      [--launch-overlay "$SEAT_DIR/launch-overlay.json"] \
+      [--model "$MODEL_ID"] [--models "$MODELS_LIST"]
+
+    # Resume
+    kimchi --session "$OPENRIG_RESUME_REF" \
+      --mode text --no-auto-update \
+      [--launch-overlay "$SEAT_DIR/launch-overlay.json"] \
+      [--model "$MODEL_ID"] [--models "$MODELS_LIST"]
+    ```
+
+    Before either exec, `OPENRIG_LAUNCH_RESULT` records format, attempt,
+    `harness: "kimchi-tui"`, the selected native reference, binary digest, and
+    producer identity when that output path is supplied. Resume lets kimchi
+    reject a missing session cleanly; it never replaces one with a fresh
+    session. There is no priming invocation or filesystem diff. Neither path
+    passes `--yolo` or `--auto`, because OpenRig currently supplies no
+    `permission_policy` data to community-harness launchers.
+
+## Verification
+
+The following evidence came from real kimchi or launcher executions during
+development, rather than source inspection alone.
+
+- **Caller-selected session IDs reached the real session manager.** A
+  `kimchi -p x --mode json --session-id <uuid>` run produced a session with
+  exactly that ID. The traced path went through
+  `@earendil-works/pi-coding-agent`'s `createSessionManager()` and
+  `SessionManager.create(..., {id})`, shared by interactive, print, and RPC
+  modes, rather than only the separate ACP session-creation path. This
+  enabled the current single-exec fresh launch without a priming call.
+
+- **Role and culture context reached the model.** Real runs used unique
+  markers in an isolated `context/role.md` and a symlinked
+  `context/culture.md`. The system prompt visible in the JSON event stream
+  contained both markers as `### Global: role` and `### Global: culture`,
+  confirming delivery of both files and transparent culture-symlink handling.
+
+- **`--launch-overlay` worked after flag registration was fixed.** A real
+  binary accepted and used the overlay after kimchi registered the option via
+  `pi.registerFlag()`. Before that fix it was rejected as an unknown option
+  regardless of agent-directory contents. The investigation exonerated the
+  earlier suspected `models.json` symlink; the current launcher therefore
+  links both credential files.
+
+- **Selective skill loading behaved as declared.** A real orchestrator
+  `agent.yaml` with `skills: []` resolved to no `skills/` directory. A
+  synthetic list containing one existing and one missing skill linked only
+  the existing skill and warned about the missing ID without aborting. The
+  bats suite additionally covers inline and block lists.
+
+- **Model arguments survived both launch paths.** A real launcher exec against
+  a fake kimchi binary captured argv for `--model` only, `--models` only, both
+  together, and no `kimchi-models.json`, on both fresh and resume paths. The
+  no-file case passed no model arguments.
+
+- **The current automated suite passes all 24 tests.** The tests use isolated
+  temporary directories and a fake kimchi executable to cover binary lookup,
+  fresh and resumed session arguments, native launch-result references,
+  `KIMCHI_CODING_AGENT_DIR`, custom seat state, credential links, role and
+  culture delivery, overlay construction and omission, and selective skills.
+
+Run the suite with:
+
+```bash
+bats tests/openrig-kimchi-launch.bats
+```
+
+Two regressions are called out explicitly:
+
+- **macOS bash 3.2:** invoking the launcher directly with `/bin/bash` must not
+  fail on an empty argument array under `set -u`.
+- **Unset `OPENRIG_SESSION_NAME`:** under bash 4.4 and newer, the launcher must
+  default the variable before parameter expansion and use the `default` seat
+  directory rather than raising an unbound-variable error.
+
+## Lessons that still apply
+
+- **The launch-result harness must match the preset name.** The JSON
+  `harness` value must be `kimchi-tui`, exactly matching `name:` in
+  `kimchi-tui.yaml`, not the binary name `kimchi`. Otherwise OpenRig rejects
+  the launch identity as naming the wrong harness.
+
+- **`protocol: pi-rpc` does not apply to kimchi.** Although kimchi uses the
+  same `@earendil-works/pi-coding-agent` library as Pi, kimchi's `--mode rpc`
+  exposes its own ACP server, not Pi's CLI/JSONL RPC contract. It also lacks
+  the `--session-dir` and `--name` interface expected by that protocol.
+
+- **Moving an existing live seat requires pod removal and re-addition, not
+  `set-runtime`.** In the released OpenRig versions checked,
+  `rig seat set-runtime --runtime <x>` accepted only built-in runtimes and did
+  not accept this community-harness target. The tested migration path was to
+  take `rig snapshot <rig>`, verify that no live queue work depended on the
+  seat, run `rig shrink <rig> <podNamespace>`, then run
+  `rig expand <rig> <pod-fragment-path> --rig-root <dir>` with the fragment
+  already declaring `runtime: kimchi-tui`. Restore edges omitted by the pod
+  fragment with `rig edge add`. This is a real removal, not a soft reconfiguration;
+  check the capabilities of the installed OpenRig version before repeating it.
+
+- **Do not reverse-engineer kimchi's cwd-to-session-folder encoding.** It is
+  not merely slash replacement; the encoded folder is wrapped in double
+  dashes. For example, `/Users/you/.openrig/workspace/kernel` becomes
+  `--Users-you-.openrig-workspace-kernel--`. If session files must be found by
+  cwd again, diff the sessions tree recursively instead of guessing this
+  encoding.
+
+- **`$TMPDIR` can differ across sandbox modes.** Sandboxed and unsandboxed
+  calls in one investigation resolved it to different real paths. Pin one
+  absolute temporary directory for an entire throwaway-rig test rather than
+  assuming `$TMPDIR` remains stable across execution modes.
+
+## What's not covered
+
+- Adoption of already-running kimchi sessions or the associated runtime
+  misidentification during discovery and adoption.
+- The full OpenRig community-harness promotion-test checklist.
+- Multiple concurrent kimchi seats; testing used one seat at a time.
+- Resume across an OpenRig daemon restart, host reboot, or kimchi version
+  upgrade.
+- Whether a long-running seat's approvals and dialogs are consistently
+  classified by OpenRig's `needsAttention` logic; unrecognized interactions
+  remain pane-driven.
+- Translation of OpenRig `permission_policy` into kimchi `--yolo` or `--auto`.
+  No such community-harness input exists in the verified integration.
 
 ## Files
 
-- `kimchi-tui.yaml` - the preset (`launch_result: true`, `first_input: true`, `resume: true`, with
-  limits reflecting everything above).
-- `openrig-kimchi-launch` - the launcher script.
-
-Both live in `$OPENRIG_HOME/community-harnesses/` alongside this doc.
+- `kimchi-tui.yaml` — preset declaration with `launch_result: true`,
+  `first_input: true`, `resume: true`, and the authoritative `limits:` list.
+- `openrig-kimchi-launch` — launcher implementing the mechanism above.
+- `setup.sh` — installer that links the launcher and this document and renders
+  the preset YAML with the checkout's absolute launcher path.
+- `tests/openrig-kimchi-launch.bats` — 24-test isolated launcher suite.
+- `README.md` — installation, usage, prerequisites, status, and test entry
+  point.
